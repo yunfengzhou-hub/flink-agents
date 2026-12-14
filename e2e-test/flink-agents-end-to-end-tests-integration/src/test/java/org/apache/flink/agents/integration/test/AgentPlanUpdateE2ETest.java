@@ -42,6 +42,8 @@ import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.functions.MapFunction;
+import org.apache.flink.api.common.state.ListState;
+import org.apache.flink.api.common.state.ListStateDescriptor;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.configuration.CheckpointingOptions;
 import org.apache.flink.configuration.Configuration;
@@ -58,6 +60,9 @@ import org.apache.flink.runtime.jobgraph.JobGraph;
 import org.apache.flink.runtime.jobgraph.SavepointRestoreSettings;
 import org.apache.flink.runtime.minicluster.MiniCluster;
 import org.apache.flink.runtime.minicluster.MiniClusterConfiguration;
+import org.apache.flink.runtime.state.FunctionInitializationContext;
+import org.apache.flink.runtime.state.FunctionSnapshotContext;
+import org.apache.flink.streaming.api.checkpoint.CheckpointedFunction;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.KeyedStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
@@ -76,10 +81,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -89,6 +96,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -96,6 +104,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -118,6 +127,146 @@ class AgentPlanUpdateE2ETest {
     private static volatile CountDownLatch releaseOldAction;
     private static volatile CountDownLatch oldActionStopped;
     private static final AtomicBoolean BLOCK_NEXT_ACTION = new AtomicBoolean();
+
+    private static volatile CountDownLatch downstreamSnapshot;
+    private static volatile CountDownLatch restored;
+    private static final AtomicBoolean failOnce = new AtomicBoolean();
+    private static final List<String> recoveredOutputs = new CopyOnWriteArrayList<>();
+
+    private static final class ObserveRecovery
+            implements MapFunction<Object, String>, CheckpointedFunction {
+        private transient ListState<String> state;
+        private final List<String> seen = new ArrayList<>();
+
+        @Override
+        public void initializeState(FunctionInitializationContext ctx) throws Exception {
+            state =
+                    ctx.getOperatorStateStore()
+                            .getListState(new ListStateDescriptor<>("seen", String.class));
+            if (ctx.isRestored()) {
+                state.get().forEach(seen::add);
+                recoveredOutputs.addAll(seen);
+                restored.countDown();
+            }
+        }
+
+        @Override
+        public void snapshotState(FunctionSnapshotContext ctx) throws Exception {
+            state.update(seen);
+            downstreamSnapshot.countDown();
+        }
+
+        @Override
+        public String map(Object value) throws Exception {
+            final String result = String.valueOf(value);
+            if (result.equals("count:3") && failOnce.compareAndSet(true, false)) {
+                throw new IOException("Fail after the completed checkpoint");
+            }
+            seen.add(result);
+            OUTPUTS.add(result);
+            if (restored.getCount() == 0) {
+                recoveredOutputs.add(result);
+            }
+            return result;
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "true,true"})
+    @Timeout(90)
+    void recoverDownstreamOutput(boolean enabled, boolean update, @TempDir Path directory)
+            throws Exception {
+        final Path input = Files.createDirectory(directory.resolve("input"));
+        final Configuration config = new Configuration();
+        config.set(RestartStrategyOptions.RESTART_STRATEGY, "fixed-delay");
+        config.set(RestartStrategyOptions.RESTART_STRATEGY_FIXED_DELAY_ATTEMPTS, 1);
+        config.set(RestartStrategyOptions.RESTART_STRATEGY_FIXED_DELAY_DELAY, Duration.ZERO);
+        downstreamSnapshot = new CountDownLatch(1);
+        restored = new CountDownLatch(1);
+        oldActionStarted = new CountDownLatch(1);
+        oldActionStopped = new CountDownLatch(1);
+        releaseOldAction = new CountDownLatch(1);
+        failOnce.set(true);
+        recoveredOutputs.clear();
+        final StreamExecutionEnvironment env =
+                StreamExecutionEnvironment.getExecutionEnvironment(config);
+        env.setParallelism(1);
+        env.enableCheckpointing(Duration.ofHours(1).toMillis());
+        final FileSource<String> source =
+                FileSource.forRecordStreamFormat(
+                                new TextLineInputFormat(),
+                                new org.apache.flink.core.fs.Path(input.toUri()))
+                        .monitorContinuously(Duration.ofMillis(50))
+                        .build();
+        final KeyedStream<String, String> keyed =
+                env.fromSource(source, WatermarkStrategy.noWatermarks(), "input")
+                        .keyBy(value -> value);
+        final AgentPlan initial = plan(false, "countWithBlockedRun");
+        CompileUtils.connectToAgent(keyed, initial, TypeInformation.of(Object.class), UID, enabled)
+                .rebalance()
+                .map(new ObserveRecovery())
+                .uid("observer")
+                .sinkTo(new DiscardingSink<>());
+        final JobGraph job = env.getStreamGraph().getJobGraph();
+        final JobID jobId = job.getJobID();
+        try (MiniCluster cluster =
+                new MiniCluster(
+                        new MiniClusterConfiguration.Builder()
+                                .withRandomPorts()
+                                .setNumSlotsPerTaskManager(3)
+                                .build())) {
+            cluster.start();
+            final URI rest = cluster.getRestAddress().get(20, TimeUnit.SECONDS);
+            cluster.submitJob(job).get(20, TimeUnit.SECONDS);
+            writeInput(directory, input, "one", "same-key");
+            awaitOutput("count:1");
+            BLOCK_NEXT_ACTION.set(true);
+            writeInput(directory, input, "two", "same-key");
+            assertThat(oldActionStarted.await(20, TimeUnit.SECONDS)).isTrue();
+            String id = null;
+            if (update) {
+                final JsonNode replacement =
+                        JSON.readTree(
+                                JSON.writeValueAsString(initial).replace("revised", "updated"));
+                id = submit(rest, jobId, replacement).path("planId").asText();
+                assertThat(id).hasSize(64);
+                awaitStatus(rest, jobId, "phase", "WAITING_FOR_CHECKPOINT");
+            }
+            final CompletableFuture<Long> checkpoint =
+                    cluster.triggerCheckpoint(jobId, CheckpointType.CONFIGURED);
+            assertThat(downstreamSnapshot.await(20, TimeUnit.SECONDS)).isTrue();
+            if (update) {
+                awaitAgentSnapshot();
+                assertThat(checkpoint).isNotDone();
+            } else {
+                checkpoint.get(20, TimeUnit.SECONDS);
+            }
+            releaseOldAction.countDown();
+            final long completed = checkpoint.get(20, TimeUnit.SECONDS);
+            awaitOutput("count:2");
+            if (update) {
+                awaitStatus(rest, jobId, "activePlanId", id);
+            }
+            writeInput(directory, input, "three", "same-key");
+            assertThat(restored.await(20, TimeUnit.SECONDS)).isTrue();
+            waitUntilCondition(() -> recoveredOutputs.contains("count:3"), 50L, 400);
+            final HttpResponse<String> response =
+                    CLIENT.send(
+                            HttpRequest.newBuilder(rest.resolve("/jobs/" + jobId + "/checkpoints"))
+                                    .GET()
+                                    .build(),
+                            HttpResponse.BodyHandlers.ofString());
+            assertThat(JSON.readTree(response.body()).at("/latest/restored/id").asLong(-1))
+                    .isEqualTo(completed);
+            cluster.cancelJob(jobId).get(20, TimeUnit.SECONDS);
+            assertThat(recoveredOutputs)
+                    .as("enabled=%s, update=%s, restored checkpoint=%s", enabled, update, completed)
+                    .containsExactly("count:1", "count:2", "count:3");
+        } finally {
+            releaseOldAction.countDown();
+            BLOCK_NEXT_ACTION.set(false);
+        }
+    }
 
     @AfterEach
     void clearOutputs() {
