@@ -1557,20 +1557,22 @@ public class ActionExecutionOperator<IN, OUT> extends AbstractStreamOperator<OUT
     }
 
     @Override
+    public void prepareSnapshotPreBarrier(long checkpointId) throws Exception {
+        super.prepareSnapshotPreBarrier(checkpointId);
+        if (planUpdateHandler.shouldSnapshot(checkpointId)) {
+            // Outputs of completed runs must precede the barrier since recovery uses the new plan.
+            waitInFlightEventsFinished();
+            planUpdateHandler.snapshot();
+        }
+    }
+
+    @Override
     public OperatorSnapshotFutures snapshotState(
             long checkpointId,
             long timestamp,
             CheckpointOptions checkpointOptions,
             CheckpointStreamFactory storageLocation)
             throws Exception {
-        if (planUpdateHandler.shouldSnapshot(checkpointId)) {
-            // Action and timer completions run in the mailbox. Task cancellation interrupts
-            // the wait if the activation checkpoint is aborted.
-            while (hasInFlightRuns()) {
-                mailboxExecutor.yield();
-            }
-            planUpdateHandler.snapshot();
-        }
         if (!parallelExecutionWithoutCoroutineEnabled) {
             return super.snapshotState(checkpointId, timestamp, checkpointOptions, storageLocation);
         }
@@ -1580,18 +1582,6 @@ public class ActionExecutionOperator<IN, OUT> extends AbstractStreamOperator<OUT
         parallelExecutionLock.acquireByMain();
         try {
             return super.snapshotState(checkpointId, timestamp, checkpointOptions, storageLocation);
-        } finally {
-            parallelExecutionLock.release();
-        }
-    }
-
-    private boolean hasInFlightRuns() throws InterruptedException {
-        if (parallelExecutionLock == null) {
-            return inFlightInputRecords != 0;
-        }
-        parallelExecutionLock.acquireByMain();
-        try {
-            return inFlightInputRecords != 0;
         } finally {
             parallelExecutionLock.release();
         }

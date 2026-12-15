@@ -37,11 +37,14 @@ import org.apache.flink.agents.plan.PythonFunction;
 import org.apache.flink.agents.plan.actions.Action;
 import org.apache.flink.agents.runtime.CompileUtils;
 import org.apache.flink.agents.runtime.operator.ActionExecutionOperator;
+import org.apache.flink.agents.runtime.operator.ActionExecutionOperatorCoordinator;
 import org.apache.flink.agents.runtime.operator.planupdate.ExternalCoordinationSupport;
 import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.functions.MapFunction;
+import org.apache.flink.api.common.state.ListState;
+import org.apache.flink.api.common.state.ListStateDescriptor;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.configuration.CheckpointingOptions;
 import org.apache.flink.configuration.Configuration;
@@ -55,14 +58,17 @@ import org.apache.flink.python.PythonOptions;
 import org.apache.flink.runtime.checkpoint.CheckpointException;
 import org.apache.flink.runtime.checkpoint.CheckpointFailureReason;
 import org.apache.flink.runtime.jobgraph.JobGraph;
+import org.apache.flink.runtime.jobgraph.OperatorID;
 import org.apache.flink.runtime.jobgraph.SavepointRestoreSettings;
 import org.apache.flink.runtime.minicluster.MiniCluster;
 import org.apache.flink.runtime.minicluster.MiniClusterConfiguration;
+import org.apache.flink.runtime.state.FunctionInitializationContext;
+import org.apache.flink.runtime.state.FunctionSnapshotContext;
+import org.apache.flink.streaming.api.checkpoint.CheckpointedFunction;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.KeyedStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.sink.v2.DiscardingSink;
-import org.apache.flink.streaming.api.graph.StreamingJobGraphGenerator;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperatorFactory;
 import org.apache.flink.streaming.api.operators.ChainingStrategy;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperatorFactory;
@@ -76,10 +82,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -89,10 +97,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -118,6 +128,127 @@ class AgentPlanUpdateE2ETest {
     private static volatile CountDownLatch releaseOldAction;
     private static volatile CountDownLatch oldActionStopped;
     private static final AtomicBoolean BLOCK_NEXT_ACTION = new AtomicBoolean();
+    private static volatile CompletableFuture<List<String>> recoveredOutputs;
+
+    private static final class ObserveRecovery
+            implements MapFunction<Object, String>, CheckpointedFunction {
+        private transient ListState<String> seen;
+        private transient boolean restored;
+
+        @Override
+        public void initializeState(FunctionInitializationContext context) throws Exception {
+            seen =
+                    context.getOperatorStateStore()
+                            .getListState(new ListStateDescriptor<>("seen", String.class));
+            restored = context.isRestored();
+        }
+
+        @Override
+        public void snapshotState(FunctionSnapshotContext context) {}
+
+        @Override
+        public String map(Object value) throws Exception {
+            final String result = String.valueOf(value);
+            if (!restored && result.equals("count:3")) {
+                throw new IOException("Fail after the completed checkpoint");
+            }
+            seen.add(result);
+            OUTPUTS.add(result);
+            if (restored && result.equals("count:3")) {
+                final List<String> history = new ArrayList<>();
+                seen.get().forEach(history::add);
+                recoveredOutputs.complete(history);
+            }
+            return result;
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "true,true"})
+    @Timeout(90)
+    void recoverDownstreamOutput(boolean enabled, boolean update, @TempDir Path directory)
+            throws Exception {
+        assumeTrue(
+                !enabled || FlinkVersion.byCode("2.5").isPresent(),
+                "Updates require Flink 2.5 or later.");
+        final Path input = Files.createDirectory(directory.resolve("input"));
+        final Configuration config = new Configuration();
+        config.set(RestartStrategyOptions.RESTART_STRATEGY, "fixed-delay");
+        config.set(RestartStrategyOptions.RESTART_STRATEGY_FIXED_DELAY_ATTEMPTS, 1);
+        config.set(RestartStrategyOptions.RESTART_STRATEGY_FIXED_DELAY_DELAY, Duration.ZERO);
+        recoveredOutputs = new CompletableFuture<>();
+        oldActionStarted = new CountDownLatch(1);
+        oldActionStopped = new CountDownLatch(1);
+        releaseOldAction = new CountDownLatch(1);
+        final StreamExecutionEnvironment env =
+                StreamExecutionEnvironment.getExecutionEnvironment(config);
+        env.setParallelism(1);
+        env.enableCheckpointing(Duration.ofHours(1).toMillis());
+        final FileSource<String> source =
+                FileSource.forRecordStreamFormat(
+                                new TextLineInputFormat(),
+                                new org.apache.flink.core.fs.Path(input.toUri()))
+                        .monitorContinuously(Duration.ofMillis(50))
+                        .build();
+        final KeyedStream<String, String> keyed =
+                env.fromSource(source, WatermarkStrategy.noWatermarks(), "input")
+                        .keyBy(value -> value);
+        final AgentPlan initial = plan(false, "countWithBlockedRun");
+        // Keep the observer in a separate task so the checkpoint barrier crosses a network edge.
+        CompileUtils.connectToAgent(keyed, initial, TypeInformation.of(Object.class), UID, enabled)
+                .rebalance()
+                .map(new ObserveRecovery())
+                .uid("observer")
+                .sinkTo(new DiscardingSink<>());
+        final JobGraph job = env.getStreamGraph().getJobGraph();
+        final JobID jobId = job.getJobID();
+        try (MiniCluster cluster =
+                new MiniCluster(
+                        new MiniClusterConfiguration.Builder()
+                                .withRandomPorts()
+                                .setNumSlotsPerTaskManager(3)
+                                .build())) {
+            cluster.start();
+            final URI rest = cluster.getRestAddress().get(20, TimeUnit.SECONDS);
+            cluster.submitJob(job).get(20, TimeUnit.SECONDS);
+            writeInput(directory, input, "one", "same-key");
+            awaitOutput("count:1");
+            BLOCK_NEXT_ACTION.set(true);
+            writeInput(directory, input, "two", "same-key");
+            assertThat(oldActionStarted.await(20, TimeUnit.SECONDS)).isTrue();
+            String id = null;
+            if (update) {
+                final JsonNode replacement = JSON.valueToTree(plan(false, "count"));
+                id = submit(rest, jobId, replacement).path("planId").asText();
+                assertThat(id).hasSize(64);
+                awaitStatus(rest, jobId, "phase", "WAITING_FOR_CHECKPOINT");
+            }
+            final CompletableFuture<Long> checkpoint =
+                    cluster.triggerCheckpoint(jobId, CheckpointType.CONFIGURED);
+            if (update) {
+                awaitActivationCheckpoint();
+                assertThat(checkpoint).isNotDone();
+            } else {
+                checkpoint.get(20, TimeUnit.SECONDS);
+            }
+            releaseOldAction.countDown();
+            final long completed = checkpoint.get(20, TimeUnit.SECONDS);
+            awaitOutput("count:2");
+            if (update) {
+                awaitStatus(rest, jobId, "activePlanId", id);
+            }
+            writeInput(directory, input, "three", "same-key");
+            final List<String> history = recoveredOutputs.get(20, TimeUnit.SECONDS);
+            assertRestoredCheckpoint(rest, jobId, completed);
+            cluster.cancelJob(jobId).get(20, TimeUnit.SECONDS);
+            assertThat(history)
+                    .as("enabled=%s, update=%s, restored checkpoint=%s", enabled, update, completed)
+                    .containsExactly("count:1", "count:2", "count:3");
+        } finally {
+            releaseOldAction.countDown();
+            BLOCK_NEXT_ACTION.set(false);
+        }
+    }
 
     @AfterEach
     void clearOutputs() {
@@ -215,7 +346,7 @@ class AgentPlanUpdateE2ETest {
             awaitOutput("second:revised:three");
             assertThat(OUTPUTS).doesNotContain("first:initial:three");
 
-            final String savepoint = savepointWithSinglePlan(cluster, jobId, directory);
+            final String savepoint = savepointWithSinglePlan(cluster, original, directory);
             cluster.cancelJob(jobId).get(20, TimeUnit.SECONDS);
             final JobGraph restored = jobGraph(input, pyFile, initial, 3, true, false);
             restored.setSavepointRestoreSettings(SavepointRestoreSettings.forPath(savepoint));
@@ -226,8 +357,7 @@ class AgentPlanUpdateE2ETest {
                     .isEqualTo(id);
             assertThat(cluster.getJobStatus(restored.getJobID()).get(20, TimeUnit.SECONDS))
                     .isEqualTo(JobStatus.RUNNING);
-            final String rescaledSavepoint =
-                    savepointWithSinglePlan(cluster, restored.getJobID(), directory);
+            final String rescaledSavepoint = savepointWithSinglePlan(cluster, restored, directory);
             cluster.cancelJob(restored.getJobID()).get(20, TimeUnit.SECONDS);
 
             final JobGraph restoredWithUpdatesDisabled =
@@ -242,13 +372,16 @@ class AgentPlanUpdateE2ETest {
         }
     }
 
-    private static String savepointWithSinglePlan(MiniCluster cluster, JobID jobId, Path directory)
+    private static String savepointWithSinglePlan(MiniCluster cluster, JobGraph job, Path directory)
             throws Exception {
         final String savepoint =
                 cluster.triggerSavepoint(
-                                jobId, directory.toString(), false, SavepointFormatType.CANONICAL)
+                                job.getJobID(),
+                                directory.toString(),
+                                false,
+                                SavepointFormatType.CANONICAL)
                         .get(25, TimeUnit.SECONDS);
-        final var operatorId = StreamingJobGraphGenerator.generateOperatorID(UID);
+        final OperatorID operatorId = agentCoordinatorId(job).orElseThrow();
         final var state =
                 TestUtils.loadCheckpointMetadata(savepoint).getOperatorStates().stream()
                         .filter(operator -> operatorId.equals(operator.getOperatorID()))
@@ -319,7 +452,7 @@ class AgentPlanUpdateE2ETest {
             awaitStatus(rest, jobId, "phase", "WAITING_FOR_CHECKPOINT");
             final CompletableFuture<Long> activation =
                     cluster.triggerCheckpoint(jobId, CheckpointType.CONFIGURED);
-            awaitAgentSnapshot();
+            awaitActivationCheckpoint();
 
             final Throwable failure = catchThrowable(() -> activation.get(20, TimeUnit.SECONDS));
             final CheckpointException checkpointFailure =
@@ -331,14 +464,7 @@ class AgentPlanUpdateE2ETest {
             assertThat(releaseOldAction.getCount()).isEqualTo(1);
 
             awaitOutput("count:2");
-            final URI checkpoints = rest.resolve("/jobs/" + jobId + "/checkpoints");
-            final HttpRequest statsRequest =
-                    HttpRequest.newBuilder(checkpoints).timeout(Duration.ofSeconds(10)).build();
-            final HttpResponse<String> response =
-                    CLIENT.send(statsRequest, HttpResponse.BodyHandlers.ofString());
-            assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
-            assertThat(JSON.readTree(response.body()).at("/latest/restored/id").asLong(-1))
-                    .isEqualTo(previousCheckpoint);
+            assertRestoredCheckpoint(rest, jobId, previousCheckpoint);
             final JsonNode status = status(rest, jobId);
             assertThat(status.path("activePlanId").isNull()).isTrue();
             assertThat(status.has("pendingPlanId")).isFalse();
@@ -349,20 +475,35 @@ class AgentPlanUpdateE2ETest {
         }
     }
 
-    private static void awaitAgentSnapshot() throws Exception {
+    private static void assertRestoredCheckpoint(URI rest, JobID jobId, long expected)
+            throws Exception {
+        final URI checkpoints = rest.resolve("/jobs/" + jobId + "/checkpoints");
+        final HttpRequest statsRequest =
+                HttpRequest.newBuilder(checkpoints).timeout(Duration.ofSeconds(10)).build();
+        final HttpResponse<String> response =
+                CLIENT.send(statsRequest, HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        assertThat(JSON.readTree(response.body()).at("/latest/restored/id").asLong(-1))
+                .isEqualTo(expected);
+    }
+
+    private static void awaitActivationCheckpoint() throws Exception {
+        // Release the blocked Action only once the operator is processing the checkpoint.
         waitUntilCondition(
                 () ->
                         Thread.getAllStackTraces().values().stream()
                                 .flatMap(Arrays::stream)
-                                .anyMatch(
+                                .filter(
                                         frame ->
                                                 frame.getClassName()
-                                                                .equals(
-                                                                        ActionExecutionOperator
-                                                                                .class
-                                                                                .getName())
-                                                        && frame.getMethodName()
-                                                                .equals("snapshotState")),
+                                                        .equals(
+                                                                ActionExecutionOperator.class
+                                                                        .getName()))
+                                .map(StackTraceElement::getMethodName)
+                                .anyMatch(
+                                        name ->
+                                                name.equals("prepareSnapshotPreBarrier")
+                                                        || name.equals("snapshotState")),
                 20L,
                 250);
     }
@@ -479,8 +620,8 @@ class AgentPlanUpdateE2ETest {
         final AgentPlan plan = plan(false, "count");
         final JobGraph legacy = jobGraph(input, null, plan, 2, false, true);
         final JobGraph updated = jobGraph(input, null, plan, 3, false, false);
-        assertThat(hasAgentCoordinator(legacy)).isFalse();
-        assertThat(hasAgentCoordinator(updated)).isTrue();
+        assertThat(agentCoordinatorId(legacy)).isEmpty();
+        assertThat(agentCoordinatorId(updated)).isPresent();
 
         try (MiniCluster cluster =
                 new MiniCluster(
@@ -521,17 +662,17 @@ class AgentPlanUpdateE2ETest {
         }
     }
 
-    private static boolean hasAgentCoordinator(JobGraph job) throws Exception {
-        final var operatorId = StreamingJobGraphGenerator.generateOperatorID(UID);
+    private static Optional<OperatorID> agentCoordinatorId(JobGraph job) throws Exception {
         final var classLoader = AgentPlanUpdateE2ETest.class.getClassLoader();
         for (var vertex : job.getVertices()) {
             for (var provider : vertex.getOperatorCoordinators()) {
-                if (provider.deserializeValue(classLoader).getOperatorId().equals(operatorId)) {
-                    return true;
+                final var coordinator = provider.deserializeValue(classLoader);
+                if (coordinator instanceof ActionExecutionOperatorCoordinator.Provider) {
+                    return Optional.of(coordinator.getOperatorId());
                 }
             }
         }
-        return false;
+        return Optional.empty();
     }
 
     private static void assertUpdatesDisabled(URI rest, JobID jobId) throws Exception {
