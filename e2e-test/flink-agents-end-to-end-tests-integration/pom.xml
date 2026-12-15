@@ -262,7 +262,7 @@ under the License.
             </properties>
         </profile>
         <profile>
-            <id>flink-2.5</id>
+            <id>preview-flink-2.5</id>
             <properties>
                 <flink.version>${flink.2.5.version}</flink.version>
                 <flink.agents.dist.artifactId>flink-agents-dist-flink-2.5</flink.agents.dist.artifactId>

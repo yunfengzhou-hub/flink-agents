@@ -48,7 +48,7 @@ under the License.
 
     <profiles>
         <profile>
-            <id>flink-2.5</id>
+            <id>preview-flink-2.5</id>
             <modules>
                 <module>preview/flink-2.5</module>
             </modules>
